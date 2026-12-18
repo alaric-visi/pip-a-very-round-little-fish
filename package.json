@@ -1,0 +1,22 @@
+{
+  "name": "pip-the-pufferfish",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pip, a very round little pufferfish, in a three.js aquarium.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@fontsource/fredoka": "^5.3.1",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.4"
+  }
+}

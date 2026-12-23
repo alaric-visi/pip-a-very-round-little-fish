@@ -1,15 +1,21 @@
 /**
- * Seeded Park–Miller generator.
+ * Seeded Park–Miller generators.
  *
- * Everything scattered at start-up (rock angles, kelp phases, light rays,
- * plankton, Pip's freckles and spots, spike lengths...) draws from this one
- * stream, so the aquarium looks the same on every load. That only holds while
- * things are built in the same order: see `createAquarium` in aquarium.ts.
+ * Each part of the scene scatters itself from its own seeded stream, so the
+ * aquarium looks the same on every load and changing one part never reshuffles
+ * another. The exported `rand` / `rr` stream is for behaviour while running.
  */
-let seed = 4021;
+export interface Random {
+  /** Uniform number in (0, 1). */
+  rand(): number;
+  /** Uniform number between `a` and `b`. */
+  rr(a: number, b: number): number;
+}
 
-/** Uniform number in (0, 1). */
-export const rand = (): number => (seed = (seed * 16807) % 2147483647) / 2147483647;
+export function createRandom(seed: number): Random {
+  let state = seed;
+  const rand = (): number => (state = (state * 16807) % 2147483647) / 2147483647;
+  return { rand, rr: (a, b) => a + (b - a) * rand() };
+}
 
-/** Uniform number between `a` and `b`. */
-export const rr = (a: number, b: number): number => a + (b - a) * rand();
+export const { rand, rr } = createRandom(4021);

@@ -55,6 +55,7 @@ export function createFood(scene: THREE.Scene, bubbles: Bubbles, view: View): Fo
       m.position.set(x + rr(-0.18, 0.18), y + rr(-0.1, 0.1), p.z + rr(-0.15, 0.15));
       m.rotation.set(rand() * TAU, rand() * TAU, rand() * TAU);
       m.scale.setScalar(0.001);
+      m.castShadow = true;
       scene.add(m);
       flakes.push({ mesh: m, t: 0, ph: rand() * TAU, spin: rr(-2, 2), landed: false, landT: 0 });
     }

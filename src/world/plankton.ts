@@ -1,83 +1,82 @@
-/** Drifting specks of plankton ("marine snow") that twinkle at night. */
+/** Drifting specks of plankton ("marine snow") that twinkle at night. Moved entirely on the GPU. */
 import * as THREE from 'three';
-import { MOTION } from '../core/motion';
-import { rand, rr } from '../core/random';
+import { createRandom } from '../core/random';
+import type { Water } from '../render/water';
+import type { Theme } from '../theme';
 import { SAND_Y } from './seabed';
 
-const COUNT = 360;
+const COUNT = 1100;
+/** Height of the column that specks sink through before wrapping to the top. */
+const COLUMN = 10.3;
 
 const vertexShader = /* glsl */ `
   attribute float aSize;
   attribute float aPh;
   uniform float uTime;
-  uniform float uScale;
+  uniform float uMotion;
+  uniform float uPixelsPerUnit;
   uniform float uTwinkle;
   varying float vA;
+  varying float vSoft;
   void main() {
-    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    vec3 p = position;
+    p.y = mod(p.y - uTime * (0.04 + 0.05 * aPh) * uMotion, ${COLUMN.toFixed(1)}) + ${SAND_Y.toFixed(1)};
+    p.x += sin(uTime * 0.25 + aPh * 20.0) * 0.24 * uMotion;
+    p.z += cos(uTime * 0.19 + aPh * 31.0) * 0.2 * uMotion;
+    vec4 mv = viewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
     float d = max(-mv.z, 0.1);
-    gl_PointSize = max(aSize * uScale / d, 1.0);
+    // specks close to the camera swell and soften, as if out of focus
+    vSoft = 1.0 - smoothstep(2.0, 5.5, d);
+    gl_PointSize = max(aSize * uPixelsPerUnit / d * (1.0 + vSoft), 1.0);
     float tw = mix(1.0, 0.3 + 0.7 * (0.5 + 0.5 * sin(uTime * (0.7 + aPh) + aPh * 40.0)), uTwinkle);
-    vA = tw * (1.0 - smoothstep(14.0, 30.0, d)) * smoothstep(0.5, 2.0, d);
+    vA = tw * (1.0 - smoothstep(14.0, 30.0, d)) * smoothstep(0.5, 2.0, d) * (1.0 - 0.7 * vSoft);
   }`;
 
 const fragmentShader = /* glsl */ `
   uniform vec3 uColor;
   uniform float uOpacity;
   varying float vA;
+  varying float vSoft;
   void main() {
     vec2 uv = gl_PointCoord * 2.0 - 1.0;
     float r2 = dot(uv, uv);
     if (r2 > 1.0) discard;
-    gl_FragColor = vec4(uColor, exp(-r2 * 3.5) * vA * uOpacity);
+    float disc = mix(exp(-r2 * 3.5), 0.6 * (1.0 - smoothstep(0.6, 1.0, r2)), vSoft);
+    gl_FragColor = vec4(uColor, disc * vA * uOpacity);
   }`;
 
-export function createPlankton(scene: THREE.Scene) {
-  const pos = new Float32Array(COUNT * 3), size = new Float32Array(COUNT), phase = new Float32Array(COUNT);
+export function createPlankton(scene: THREE.Scene, water: Water) {
+  const { rand, rr } = createRandom(1001);
+  const position: number[] = [], size: number[] = [], phase: number[] = [];
   for (let i = 0; i < COUNT; i++) {
-    pos[i * 3] = rr(-16, 16);
-    pos[i * 3 + 1] = rr(SAND_Y, 8);
-    pos[i * 3 + 2] = rr(-16, 7);
-    size[i] = rr(0.025, 0.07);
-    phase[i] = rand();
+    position.push(rr(-16, 16), rr(0, COLUMN), rr(-16, 7));
+    size.push(0.016 + 0.05 * rand() * rand());
+    phase.push(rand());
   }
-  const posAttr = new THREE.BufferAttribute(pos, 3);
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', posAttr);
-  geometry.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
-  geometry.setAttribute('aPh', new THREE.BufferAttribute(phase, 1));
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(position, 3));
+  geometry.setAttribute('aSize', new THREE.Float32BufferAttribute(size, 1));
+  geometry.setAttribute('aPh', new THREE.Float32BufferAttribute(phase, 1));
 
   const uniforms = {
-    uTime: { value: 0 },
-    /** Pixels per world unit at distance 1; set by the layout. */
-    uScale: { value: 300 },
-    uColor: { value: new THREE.Color('#ffffff') },
+    ...water.uniforms,
+    uColor: { value: new THREE.Color() },
     uOpacity: { value: 0.34 },
     uTwinkle: { value: 0 },
   };
-  const material = new THREE.ShaderMaterial({
+  const points = new THREE.Points(geometry, new THREE.ShaderMaterial({
     uniforms, vertexShader, fragmentShader,
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  });
-  const points = new THREE.Points(geometry, material);
+  }));
   points.frustumCulled = false;
   scene.add(points);
 
-  /** Sink slowly, sway a little and wrap back to the top. */
-  function update(dt: number, t: number): void {
-    uniforms.uTime.value = t;
-    for (let i = 0; i < COUNT; i++) {
-      const ph = phase[i];
-      let y = pos[i * 3 + 1] - (0.04 + 0.05 * ph) * dt * MOTION;
-      pos[i * 3] += Math.sin(t * 0.25 + ph * 20) * 0.06 * dt * MOTION;
-      if (y < SAND_Y) y += 10.3;
-      pos[i * 3 + 1] = y;
-    }
-    posAttr.needsUpdate = true;
-  }
-
-  return { uniforms, update };
+  return {
+    applyTheme(theme: Theme): void {
+      theme.color(uniforms.uColor.value, 'snow');
+      uniforms.uOpacity.value = theme.number('snowI');
+      uniforms.uTwinkle.value = theme.number('twinkle');
+    },
+  };
 }
-
-export type Plankton = ReturnType<typeof createPlankton>;

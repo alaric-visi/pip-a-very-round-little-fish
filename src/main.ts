@@ -39,7 +39,7 @@ function main(): void {
     return;
   }
   useLegacyColor(renderer);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.shadowMap.enabled = true;
   renderer.setClearColor(0x000000, 0);
   const canvas = renderer.domElement;
   canvas.setAttribute('role', 'img');
@@ -62,13 +62,10 @@ function main(): void {
     feed: () => aquarium.feedNearPip(),
   });
 
-  // The first frame has dt = 0; long gaps (a hidden tab) are capped at 1/20 s.
   let last: number | null = null;
   renderer.setAnimationLoop((now) => {
-    const dt = last === null ? 0 : Math.min((now - last) / 1000, 1 / 20);
+    aquarium.frame(last === null ? 0 : (now - last) / 1000);
     last = now;
-    aquarium.update(dt);
-    aquarium.render();
   });
 }
 

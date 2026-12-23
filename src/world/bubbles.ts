@@ -2,6 +2,8 @@
 import * as THREE from 'three';
 import { TAU, smoothstep } from '../core/math';
 import { rand, rr } from '../core/random';
+import type { Water } from '../render/water';
+import type { Theme } from '../theme';
 
 const MAX = 220;
 /** Bubbles fade out as they approach this height. */
@@ -10,12 +12,12 @@ const TOP = 7.5;
 const vertexShader = /* glsl */ `
   attribute float aSize;
   attribute float aAlpha;
-  uniform float uScale;
+  uniform float uPixelsPerUnit;
   varying float vA;
   void main() {
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
-    gl_PointSize = aSize * uScale / max(-mv.z, 0.1);
+    gl_PointSize = aSize * uPixelsPerUnit / max(-mv.z, 0.1);
     vA = aAlpha;
   }`;
 
@@ -26,10 +28,14 @@ const fragmentShader = /* glsl */ `
     vec2 uv = gl_PointCoord * 2.0 - 1.0;
     float r = length(uv);
     if (r > 1.0 || vA <= 0.0) discard;
-    float rim = smoothstep(0.62, 0.92, r) * (1.0 - smoothstep(0.92, 1.0, r));
-    float hl = 1.0 - smoothstep(0.0, 0.3, length(uv - vec2(-0.34, -0.36)));
-    float a = clamp(rim * 0.85 + hl * 0.95 + 0.12 * (1.0 - r), 0.0, 1.0);
-    gl_FragColor = vec4(uColor, a * vA);
+    float rim = smoothstep(0.6, 0.93, r) * (1.0 - smoothstep(0.93, 1.0, r));
+    float hl = 1.0 - smoothstep(0.05, 0.27, length((uv - vec2(-0.36, -0.4)) * vec2(1.0, 1.35)));
+    // light gathered on the far side, and a thin soap-film shimmer round the rim
+    float bounce = smoothstep(0.55, 0.85, r) * (1.0 - smoothstep(0.85, 0.97, r)) * max(dot(uv / max(r, 0.01), vec2(0.62, 0.78)), 0.0);
+    vec3 film = 0.5 + 0.5 * cos(6.2832 * (r * 1.4 + uv.y * 0.3 + vec3(0.0, 0.33, 0.67)));
+    vec3 col = mix(uColor, uColor * (0.72 + 0.5 * film), rim * 0.7);
+    float a = clamp(rim * 0.75 + hl + bounce * 0.6 + 0.08 * (1.0 - r), 0.0, 1.0);
+    gl_FragColor = vec4(col, a * vA);
   }`;
 
 interface Bubble {
@@ -44,7 +50,7 @@ interface Bubble {
   ph: number;
 }
 
-export function createBubbles(scene: THREE.Scene) {
+export function createBubbles(scene: THREE.Scene, water: Water) {
   const pos = new Float32Array(MAX * 3), size = new Float32Array(MAX), alpha = new Float32Array(MAX);
   const posAttr = new THREE.BufferAttribute(pos, 3);
   const sizeAttr = new THREE.BufferAttribute(size, 1);
@@ -54,11 +60,7 @@ export function createBubbles(scene: THREE.Scene) {
   geometry.setAttribute('aSize', sizeAttr);
   geometry.setAttribute('aAlpha', alphaAttr);
 
-  const uniforms = {
-    /** Pixels per world unit at distance 1; set by the layout. */
-    uScale: { value: 300 },
-    uColor: { value: new THREE.Color('#ffffff') },
-  };
+  const uniforms = { ...water.uniforms, uColor: { value: new THREE.Color() } };
   const material = new THREE.ShaderMaterial({
     uniforms, vertexShader, fragmentShader,
     transparent: true, depthWrite: false,
@@ -124,7 +126,11 @@ export function createBubbles(scene: THREE.Scene) {
     alphaAttr.needsUpdate = true;
   }
 
-  return { uniforms, spawn, update };
+  function applyTheme(theme: Theme): void {
+    theme.color(uniforms.uColor.value, 'bubble');
+  }
+
+  return { spawn, update, applyTheme };
 }
 
 export type Bubbles = ReturnType<typeof createBubbles>;

@@ -9,18 +9,17 @@ import { rand, rr } from '../core/random';
 import type { Pointer } from '../input';
 import type { View } from '../view';
 import type { Bubbles } from '../world/bubbles';
-import type { Food } from '../world/food';
+import type { Flake, Food } from '../world/food';
 import { sandAt } from '../world/seabed';
-import { BASE_S, LID_CLOSED, LID_HAPPY, LID_OPEN, LID_WIDE, PUFF_S, createPipModel, type PipModel } from './model';
+import { BASE_S, LID_CLOSED, LID_HAPPY, LID_OPEN, LID_WIDE, PUFF_S, createPipModel, type PipModel, type PipSurroundings } from './model';
 
-export interface PipDeps {
+export interface PipDeps extends PipSurroundings {
   scene: THREE.Scene;
   camera: THREE.Camera;
   view: View;
   pointer: Pointer;
   food: Food;
   bubbles: Bubbles;
-  anisotropy: number;
 }
 
 export interface Pip {
@@ -40,8 +39,8 @@ export interface Pip {
   shadow(out: THREE.Vector4, strength: number): void;
 }
 
-export function createPip({ scene, camera, view, pointer, food, bubbles, anisotropy }: PipDeps): Pip {
-  const model = createPipModel(anisotropy);
+export function createPip({ scene, camera, view, pointer, food, bubbles, ...surroundings }: PipDeps): Pip {
+  const model = createPipModel(surroundings);
   const { root, bob } = model;
   const S = model.scale;
   const bounds = view.bounds;
@@ -67,6 +66,8 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
   const raycaster = new THREE.Raycaster();
   const gazePlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
   let puffed = false;
+
+  const watchingPointer = (): boolean => pointer.active > 0 && pointer.inside;
 
   function pickWander(): void {
     st.wanderT = rr(3.5, 7);
@@ -100,10 +101,8 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
     }
   }
 
-  function update(dt: number, t: number): void {
-    // ── where does Pip want to go?
-    puffed = st.puff > 0.35 || st.puffTarget > 0.5;
-    const flake = puffed ? null : food.nearest(mouthW);
+  /** Pick a destination and swim toward it, staying inside the visible water. */
+  function swim(dt: number, flake: Flake | null): void {
     let maxSpeed = 0.65 * MOTION, resp = 1.5;
     if (st.intro) {
       maxSpeed = 1.1;
@@ -113,6 +112,7 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
       st.target.copy(flake.mesh.position).sub(tA.subVectors(mouthW, st.pos)); // bring the mouth, not the middle
       maxSpeed = 1.8;
       resp = 3.2;
+      if (st.intro) st.wanderT = 0; // the food may be off screen: swim on in once it's gone
     } else if (puffed) {
       st.target.set(
         clamp(st.pos.x, -bounds.x * 0.5, bounds.x * 0.5),
@@ -123,57 +123,53 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
       resp = 1.2;
     } else {
       st.wanderT -= dt;
-      if (!st.intro && (st.wanderT <= 0 || st.pos.distanceTo(st.target) < 0.3)) pickWander();
+      if (st.wanderT <= 0 || st.pos.distanceTo(st.target) < 0.3) pickWander();
     }
     tA.subVectors(st.target, st.pos);
     const dist = tA.length();
     tA.multiplyScalar(dist > 1e-4 ? Math.min(maxSpeed, dist * 1.2) / dist : 0);
     st.vel.lerp(tA, 1 - Math.exp(-resp * dt));
     st.pos.addScaledVector(st.vel, dt);
-    const floorY = sandAt(st.pos.x, st.pos.z) + (flake ? 1.02 : 1.25) + Math.max(0, st.puff) * 0.55;
-    const roomX = view.halfW - Math.max(S.x, S.z) - 0.25; // keep the whole body on screen
-    st.pos.x = clamp(st.pos.x, st.intro ? -bounds.x - 8 : -Math.max(roomX, 0), Math.max(roomX, 0));
-    st.pos.y = clamp(
-      st.pos.y, floorY,
-      Math.max(floorY, Math.min(flake ? view.top - 0.7 : bounds.yMax, view.top - S.y - 0.35)),
-    );
-    st.pos.z = clamp(st.pos.z, bounds.zMin, bounds.zMax);
+    keepInView(flake !== null);
+  }
 
-    // ── heading: travel direction, biased toward the viewer when idle
-    const speed = st.vel.length();
-    let hx: number, hz: number;
+  function keepInView(chasing: boolean): void {
+    const floorY = sandAt(st.pos.x, st.pos.z) + (chasing ? 1.02 : 1.25) + Math.max(0, st.puff) * 0.55;
+    const roomX = Math.max(view.halfW - Math.max(S.x, S.z) - 0.25, 0); // keep the whole body on screen
+    const ceiling = Math.min(chasing ? view.top - 0.7 : bounds.yMax, view.top - S.y - 0.35);
+    st.pos.x = clamp(st.pos.x, st.intro ? -bounds.x - 8 : -roomX, roomX);
+    st.pos.y = clamp(st.pos.y, floorY, Math.max(floorY, ceiling));
+    st.pos.z = clamp(st.pos.z, bounds.zMin, bounds.zMax);
+  }
+
+  /** Face the travel direction (biased toward the viewer when idle) or the food. */
+  function turn(dt: number, flake: Flake | null): void {
+    let hx: number, hz: number, pitch: number;
     if (flake) {
-      hx = flake.mesh.position.x - st.pos.x;
-      hz = flake.mesh.position.z - st.pos.z;
-      const l = Math.hypot(hx, hz);
-      if (l > 1e-3) {
-        hx /= l;
-        hz /= l;
-      } else {
-        hx = 0;
-        hz = 1;
-      }
-      hz += 0.12;
+      const dx = flake.mesh.position.x - st.pos.x;
+      const dy = flake.mesh.position.y - st.pos.y;
+      const dz = flake.mesh.position.z - st.pos.z;
+      const dist = Math.hypot(dx, dz);
+      hx = dist > 1e-3 ? dx / dist : 0;
+      hz = (dist > 1e-3 ? dz / dist : 1) + 0.12;
+      pitch = clamp(-Math.atan2(dy, Math.max(dist, 0.35)) * 0.9, -0.8, 0.8);
     } else {
       hx = st.vel.x * 1.6;
       hz = st.vel.z * 1.6 + 0.55;
-      if (pointer.active > 0 && pointer.inside) hx += clamp(pointerWorld.x - st.pos.x, -2, 2) * 0.18;
+      if (watchingPointer()) hx += clamp(pointerWorld.x - st.pos.x, -2, 2) * 0.18;
+      pitch = clamp(-st.vel.y * 0.55, -0.45, 0.45);
     }
     const prevYaw = st.yaw;
     st.yaw = dampAngle(st.yaw, Math.atan2(hx, hz), flake ? 5 : 2.4, dt);
     const yawRate = wrapAngle(st.yaw - prevYaw) / Math.max(dt, 1e-3);
-    let pitchT = clamp(-st.vel.y * 0.55, -0.45, 0.45);
-    if (flake) {
-      const dy = flake.mesh.position.y - st.pos.y;
-      const hd = Math.hypot(flake.mesh.position.x - st.pos.x, flake.mesh.position.z - st.pos.z);
-      pitchT = clamp(-Math.atan2(dy, Math.max(hd, 0.35)) * 0.9, -0.8, 0.8);
-    }
-    st.pitch = damp(st.pitch, pitchT, 3.2, dt);
+    st.pitch = damp(st.pitch, pitch, 3.2, dt);
     st.roll = damp(st.roll, clamp(-yawRate * 0.2, -0.38, 0.38), 3, dt);
     root.position.copy(st.pos);
     root.rotation.set(st.pitch, st.yaw, st.roll);
+  }
 
-    // ── puff spring (bouncy going up, softer coming down)
+  /** Step the puff spring: bouncy going up, softer coming down. */
+  function springPuff(dt: number): void {
     if (st.puffHold > 0) {
       st.puffHold -= dt;
       if (st.puffHold <= 0) {
@@ -185,10 +181,13 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
     const K = inflating ? 78 : 30, C = inflating ? 7.5 : 8.8;
     st.puffV += (K * (st.puffTarget - st.puff) - C * st.puffV) * dt;
     st.puff += st.puffV * dt;
-    const P = clamp(st.puff, -0.12, 1.3), P01 = clamp(P, 0, 1);
+  }
 
+  /** Size the body from the puff amount, breathing and chomping; beat the fins. */
+  function poseBody(dt: number, t: number, puff01: number): void {
+    const P = clamp(st.puff, -0.12, 1.3);
     S.set(lerp(BASE_S.x, PUFF_S.x, P), lerp(BASE_S.y, PUFF_S.y, P), lerp(BASE_S.z, PUFF_S.z, P));
-    S.multiplyScalar(1 + 0.016 * Math.sin(t * 2.3) * (1 - P01)); // breathing
+    S.multiplyScalar(1 + 0.016 * Math.sin(t * 2.3) * (1 - puff01)); // breathing
     st.chomp = Math.max(0, st.chomp - dt * 3.5);
     const ch = Math.sin(st.chomp * Math.PI) * 0.1;
     S.x *= 1 + ch * 0.5;
@@ -196,10 +195,10 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
     S.y *= 1 - ch;
     model.applyShape(lerp(0.14, 1, smoothstep(0.08, 0.9, P)) + Math.max(0, P - 1) * 0.5);
 
-    // ── fins
+    const speed = st.vel.length();
     st.finPh += dt * (puffed ? 19 : 9 + speed * 5);
     st.tailPh += dt * (3 + speed * 7 + (puffed ? 5 : 0));
-    model.flapFins(st.finPh, st.tailPh, P01, speed);
+    model.flapFins(st.finPh, st.tailPh, puff01, speed);
 
     bob.position.y = Math.sin(t * 1.7) * 0.055 * MOTION;
     bob.rotation.x = Math.sin(t * 1.3 + 1) * 0.03;
@@ -207,9 +206,11 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
     root.updateMatrixWorld(true);
     model.mouth.getWorldPosition(mouthW);
     fwd.set(0, 0, 1).applyQuaternion(root.quaternion);
+  }
 
-    // ── gaze: pointer > food > the viewer (with little glances around)
-    if (pointer.active > 0 && pointer.inside) {
+  /** Look at the pointer, else food, else the viewer with little glances around. */
+  function look(dt: number, flake: Flake | null): void {
+    if (watchingPointer()) {
       raycaster.setFromCamera(pointer.ndc, camera);
       gazePlane.constant = -(st.pos.z + 1.4);
       if (raycaster.ray.intersectPlane(gazePlane, tB)) pointerWorld.copy(tB);
@@ -227,35 +228,41 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
     }
     st.gaze.lerp(tB, 1 - Math.exp(-14 * dt));
     model.aimEyes(st.gaze);
+  }
 
-    // ── lids: blink, go wide when puffed, squint happily after a snack
+  /** Advance the blink timer; returns how closed the lids are, 0..1. */
+  function blink(dt: number): number {
     st.blinkIn -= dt;
     if (st.blinkIn <= 0 && st.blinkT < 0) {
       st.blinkT = 0;
       st.blinkIn = rand() < 0.2 ? 0.3 : rr(2.4, 5.6); // sometimes a double blink
     }
-    let close = 0;
-    if (st.blinkT >= 0) {
-      st.blinkT += dt;
-      const x = st.blinkT / 0.18;
-      close = x < 0.45 ? x / 0.45 : 1 - (x - 0.45) / 0.55;
-      if (x >= 1) {
-        st.blinkT = -1;
-        close = 0;
-      }
+    if (st.blinkT < 0) return 0;
+    st.blinkT += dt;
+    const x = st.blinkT / 0.18;
+    if (x >= 1) {
+      st.blinkT = -1;
+      return 0;
     }
+    return clamp(x < 0.45 ? x / 0.45 : 1 - (x - 0.45) / 0.55, 0, 1);
+  }
+
+  /** Lids go wide when puffed and squint after a snack; the mouth smiles or gapes. */
+  function poseFace(dt: number, puff01: number): void {
+    const closed = blink(dt);
     st.happy = Math.max(0, st.happy - dt);
-    const happyK = smoothstep(0, 0.3, st.happy);
-    const openA = lerp(lerp(LID_OPEN, LID_WIDE, P01), LID_HAPPY, happyK);
-    model.setLids(lerp(openA, LID_CLOSED, clamp(close, 0, 1)));
+    const happy = smoothstep(0, 0.3, st.happy);
+    const open = lerp(lerp(LID_OPEN, LID_WIDE, puff01), LID_HAPPY, happy);
+    model.setLids(lerp(open, LID_CLOSED, closed));
 
-    // ── mouth
     st.gape = Math.max(0, st.gape - dt * 4.5);
-    const gp = Math.sin(st.gape * Math.PI);
-    const sk = Math.max((1 - 0.5 * P01) * (1 - gp) * (1 + 0.15 * happyK), 0.001);
-    model.setMouth(gp, sk, happyK);
+    const gape = Math.sin(st.gape * Math.PI);
+    const smile = Math.max((1 - 0.5 * puff01) * (1 - gape) * (1 + 0.15 * happy), 0.001);
+    model.setMouth(gape, smile, happy);
+  }
 
-    // ── bubbles from Pip: idle burps, and a stream while deflating
+  /** Idle burps, and a stream of bubbles while deflating. */
+  function blowBubbles(dt: number): void {
     st.bubbleIn -= dt;
     if (st.bubbleIn <= 0 && !puffed) {
       st.bubbleIn = rr(2.5, 6.5);
@@ -272,6 +279,19 @@ export function createPip({ scene, camera, view, pointer, food, bubbles, anisotr
         bubbles.spawn(tA, rr(0.035, 0.1), fwd.x * 0.9, 0.2, fwd.z * 0.9);
       }
     }
+  }
+
+  function update(dt: number, t: number): void {
+    puffed = st.puff > 0.35 || st.puffTarget > 0.5;
+    const flake = puffed ? null : food.nearest(mouthW);
+    swim(dt, flake);
+    turn(dt, flake);
+    springPuff(dt);
+    const puff01 = clamp(st.puff, 0, 1);
+    poseBody(dt, t, puff01);
+    look(dt, flake);
+    poseFace(dt, puff01);
+    blowBubbles(dt);
   }
 
   function shadow(out: THREE.Vector4, strength: number): void {

@@ -9,13 +9,15 @@ import { damp, lerp } from './core/math';
 const PALETTE = {
   light: {
     sky: '#c8f5ff', ground: '#e6cc98', hemiI: 0.72, key: '#fff0cf', keyI: 0.85, rim: '#a9f2ff', rimI: 0.45,
-    sand: '#e9d3a0', sandDark: '#c9ab72', caustic: '#fffbea', causticI: 0.38, ray: '#ffffff', rayI: 1,
-    snow: '#ffffff', snowI: 0.34, twinkle: 0, glow: 0, bubble: '#ffffff', small: '#3f86b3',
+    sand: '#e9d3a0', sandDark: '#c9ab72', caustic: '#fffbea', causticI: 0.72, ray: '#ffffff', rayI: 1,
+    snow: '#ffffff', snowI: 0.34, twinkle: 0, glow: 0, bubble: '#ffffff', small: '#3f86b3', reefFish: '#f08a3c',
+    reflectI: 0.5,
   },
   dark: {
     sky: '#5277b3', ground: '#0f1a30', hemiI: 0.85, key: '#a9c7ff', keyI: 0.62, rim: '#62f1ff', rimI: 0.9,
-    sand: '#2f3f62', sandDark: '#1b2644', caustic: '#8ec6ff', causticI: 0.26, ray: '#7bafff', rayI: 0.5,
-    snow: '#7ef9ff', snowI: 1, twinkle: 1, glow: 0.9, bubble: '#d4ecff', small: '#2a4f78',
+    sand: '#2f3f62', sandDark: '#1b2644', caustic: '#8ec6ff', causticI: 0.6, ray: '#7bafff', rayI: 0.5,
+    snow: '#7ef9ff', snowI: 1, twinkle: 1, glow: 0.9, bubble: '#d4ecff', small: '#2a4f78', reefFish: '#8a5a5e',
+    reflectI: 0.3,
   },
 } as const;
 

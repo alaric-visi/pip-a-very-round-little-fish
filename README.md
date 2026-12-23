@@ -1,6 +1,6 @@
 # Pip the Pufferfish
 
-An interactive 3D WebGL aquarium built with **Three.js** and **TypeScript**, featuring **Pip** — a procedurally textured, spring-animated pufferfish swimming over a caustic-lit sandy seabed.
+An interactive 3D WebGL aquarium built with **Three.js** and **TypeScript**, featuring **Pip** — a procedurally textured, spring-animated pufferfish swimming over a coral reef lit by moving caustics.
 
 All geometry, textures, shaders, and animations are generated client-side at startup with **zero external asset downloads or runtime network requests**. Both **Three.js** and the **Fredoka** typeface are bundled directly via Vite.
 
@@ -45,8 +45,8 @@ index.html                 Page shell, HUD overlay, and WebGL fallback host
 vite.config.ts             Relative base ('./') and ES2022 build config
 tsconfig.json              Strict TypeScript configuration
 src/
-  main.ts                  WebGLRenderer setup, ResizeObserver, frame loop (dt capped at 1/20 s)
-  aquarium.ts              Scene assembly, 3-point lighting, theme application, update tick
+  main.ts                  WebGLRenderer setup, ResizeObserver, frame loop
+  aquarium.ts              Scene assembly, lighting, theme application, one-frame update and draw
   view.ts                  Aspect-aware camera framing and responsive swim bounds
   theme.ts                 Dual-palette CSS token reader and smooth theme interpolator
   input.ts                 Raycasting, tap/drag filtering, buttons, and keyboard bindings
@@ -54,23 +54,34 @@ src/
   core/
     math.ts                TAU, clamp, lerp, exponential damp, dampAngle, smoothstep, wrapAngle
     motion.ts              Respects prefers-reduced-motion (halves ambient motion scale)
-    random.ts              Seeded Park–Miller PRNG (seed = 4021) for deterministic generation
+    noise.ts               Seeded 3D gradient noise, fractal noise, and repeating 2D noise
+    random.ts              Seeded Park–Miller generators, one independent stream per system
   render/
+    quality.ts             Canvas pixel cap and the governor that steps quality down if frames run slow
+    water.ts               Shared uniforms; adds caustics, soft highlights and GPU motion to materials
+    caustics.ts            Draws moving caustics into one small repeating texture per frame
+    surfaces.ts            Sand and rock relief textures, plus triplanar mapping
+    reflections.ts         Blurred underwater surroundings reflected by Pip
+    geometry.ts            Wrapped surfaces, seamless spheres, merging and instancing helpers
+    canvas.ts              Canvas and pixel-painting helpers, relief-to-normal-map baking
     legacy.ts              r128 -> r187 linear color and π-scaled legacy lighting compatibility
-    textures.ts            Procedural 2D canvas generators (skin albedo/glow, fin membrane, sun rays)
   pip/
-    model.ts               3D rig, surface-pinned features, 300-point Fibonacci InstancedMesh spikes
+    model.ts               3D rig, surface-pinned features, instanced spikes
+    skin.ts                Painted skin, iris and fin textures
     pip.ts                 Wander AI, food pursuit, puff spring physics, gaze, blinking, burps
   world/
-    seabed.ts              Custom GLSL dune displacement, Voronoi caustics, and soft shadow shader
-    rocks.ts               Displaced mossy boulders with seam-welded normals and vertex colors
-    kelp.ts                12 animated vertex-colored kelp ribbons with frame-updated geometry
-    sunRays.ts             7 additive-blended breathing shafts of sunlight
-    plankton.ts            360-particle additive marine snow shader with night-mode twinkle
-    bubbles.ts             220-slot pooled point-sprite bubble system with procedural rim/highlight shader
+    seabed.ts              Rippled sand with caustics, glints, shadows and contact shading
+    rocks.ts               Chipped boulders with moss and coralline crust
+    reef.ts                Staghorn and brain corals, tube sponges, starfish and shells
+    softCorals.ts          Swaying sea fans and anemones
+    plants.ts              Instanced kelp and seagrass, bent by the current on the GPU
+    pebbles.ts             420 instanced pebbles
+    sunlight.ts            Shafts of sunlight and the rippling water surface
+    plankton.ts            1,100-particle marine snow, moved on the GPU
+    bubbles.ts             220-slot pooled point-sprite bubble system
     vents.ts               Two seafloor bubble vents emitting periodic bursts
-    school.ts              9 distant schooling fish orbiting an elliptical path behind the rocks
-    food.ts                Sinking, fluttering, settling dodecahedral food flakes
+    school.ts              Three schools (56 fish) in one instanced mesh
+    food.ts                Sinking, fluttering, settling food flakes
 ```
 
 ---
@@ -79,12 +90,12 @@ src/
 
 ### 1. Entry, Frame Loop & Responsive Framing (`src/main.ts`, `src/view.ts`)
 
-- **Renderer:** `THREE.WebGLRenderer` with `antialias: true`, `alpha: true`, `powerPreference: 'high-performance'`, pixel ratio capped at `2`, and transparent clear color so the CSS radial/linear water backdrop shows behind distant fog.
-- **Frame Loop:** Uses `renderer.setAnimationLoop` with `dt` clamped to `1 / 20 s` (first frame uses `dt = 0`) to prevent physics spikes after background tab throttling.
+- **Renderer:** `THREE.WebGLRenderer` with `antialias: true`, `alpha: true`, `powerPreference: 'high-performance'`, PCF shadow maps, and transparent clear color so the CSS radial/linear water backdrop shows behind distant fog.
+- **Frame Loop:** Uses `renderer.setAnimationLoop`. The simulation step is clamped to `1 / 20 s` (first frame uses `0`) to prevent physics spikes after background tab throttling.
 - **Responsive Camera Framing (`frameView`):** Uses a `38°` vertical FOV camera and pulls `camDist` back on narrow/portrait viewports via `max(2.5, 2.1 / aspect) / tan(fov / 2)`. From that distance, it updates:
   - `view.bounds` so Pip stays comfortably inside the visible frustum.
-  - Exponential distance fog (`near = camDist + 1.5`, `far = camDist + 27`).
-  - Seabed detail/fade ranges (`uDetail`, `uFade`) and point-sprite pixel scale (`uScale = canvas.height / (2 * tanHalf)`).
+  - Linear distance fog (`near = camDist + 1.5`, `far = camDist + 27`).
+  - Seabed fade range (`uFade`) and point-sprite pixel scale (`uPixelsPerUnit = canvas.height / (2 * tanHalf)`).
 
 ### 2. Three.js r128 → r187 Look Compatibility (`src/render/legacy.ts`)
 
@@ -104,23 +115,34 @@ Originally authored for Three.js `r128`, the project preserves its hand-tuned pa
   - **Eyelids:** smooth transitions between `LID_OPEN (-0.78 rad)`, `LID_WIDE (-1.15 rad)` when puffed, `LID_HAPPY (-0.12 rad)` squint after eating, and `LID_CLOSED (1.66 rad)` with occasional double-blinks.
   - **Feeding:** switches to higher pursuit speed (`1.8` vs `0.65` idle), aligns Pip's mouth (rather than body center) to the nearest flake, triggers a squash-and-stretch chomp animation within `BITE_RADIUS = 0.4`, and burps 4 bubbles.
 
-### 4. Procedural Canvas Textures (`src/render/textures.ts`)
+### 4. Lighting & Materials (`src/render/`)
 
-- **`paintSkin` (`1024 × 512`):** Paints an equirectangular diffuse map with a 6-stop golden-to-cream vertical gradient, 2,400 latitude-compensated freckles, up to 80 non-overlapping brown spots (kept clear of the face), and radial-gradient rosy cheeks — plus a paired `1024 × 512` emissive glow map containing just the spots for dark mode.
-- **`paintFin` (`256 × 256`):** Synthesizes pixel-level `ImageData` for a translucent 9-rib fan membrane with scalloped edge alpha.
-- **`paintRay` (`64 × 256`):** Generates a soft Gaussian-profile vertical beam texture used by the additive sun-ray planes.
+- **One shared look (`water.ts`):** `patchSurface` extends standard Three.js materials with moving caustics, highlights that roll off instead of clipping, and optional GPU motion. All of them read one set of `water.uniforms`, so time, theme and glow are set once per frame.
+- **Caustics (`caustics.ts`):** A grid of light is bent by 14 travelling waves and drawn into a `512 × 512` repeating texture; where the grid bunches up, the light is brighter. It is drawn once per frame, then sampled by every surface.
+- **Shadows:** The sun casts a `1024 × 1024` shadow map covering the middle of the scene. Moving plants use a matching depth material so their shadows sway too. Soft shading where rocks meet sand is baked once.
+- **Relief (`surfaces.ts`, `canvas.ts`):** Sand ripples and pitted rock are baked into `512 × 512` textures. Rock is mapped from three sides (triplanar), so it never stretches.
+- **Pip's textures (`skin.ts`):** A `2048 × 1024` colour map with freckles, irregular two-tone spots and rosy cheeks; a half-size glow map of just the spots for dark mode; a `1024 × 512` leathery normal map; irises with radial fibres; and translucent fins with branching rays.
+- **Reflections (`reflections.ts`):** A blurred underwater environment, built once and used only by Pip's glossy materials.
 
-### 5. Custom Shaders & World Systems (`src/world/`)
+### 5. World Systems (`src/world/`)
 
-- **Seabed & Caustics (`seabed.ts`):** A `90 × 90` (`180 × 180` segment) plane at `SAND_Y = -2.3` displaced in the vertex shader by `duneH(vec2)` (mirrored identically on the CPU in `sandAt(x, z)` for grounding rocks, kelp, vents, food, and minimum swim altitude). The fragment shader computes finite-difference normals, domain-warped dual-layer Voronoi edge caustics, fine sand grain noise, an analytical soft circular shadow under Pip (`uShadow`), and depth-based detail/alpha fog fadeout.
-- **Bubbles (`bubbles.ts`) & Vents (`vents.ts`):** A 220-particle pooled `THREE.Points` buffer (`aSize`, `aAlpha`) rendered with a custom fragment shader drawing crisp bubble rims and specular highlights. Fed by two seafloor vents, food drops, idle burps, and post-puff deflation.
-- **Marine Snow (`plankton.ts`):** 360 additive-blended particles (`aSize`, `aPh`) drifting downward and wrapping vertically, with distance attenuation and night-mode twinkle modulation (`uTwinkle`).
-- **Kelp (`kelp.ts`) & Rocks (`rocks.ts`):** 12 `28`-segment vertex-colored kelp ribbons with multi-frequency current sway and per-frame normal recomputation; 14 sinusoidally displaced boulders with welded seam normals and normal-driven mossy vertex shading.
+- **Seabed (`seabed.ts`):** A `90 × 90` plane at `SAND_Y = -2.3` displaced in the vertex shader by dunes. `sandAt(x, z)` repeats the same formula on the CPU, to sit things on the sand and set Pip's minimum altitude.
+- **Rocks (`rocks.ts`):** Seamless spheres with flat faces sliced off, then roughened. `heightAt(x, z)` lets corals and plants grow on top of them.
+- **Plants and soft corals:** Kelp, seagrass, sea fans and anemone tentacles are instanced and sway in the vertex shader, so they cost no CPU time per frame.
+- **Bubbles (`bubbles.ts`) & Vents (`vents.ts`):** A 220-particle pooled `THREE.Points` buffer fed by two seafloor vents, food drops, idle burps, and post-puff deflation.
 
-### 6. Deterministic Seeding, Theming & Accessibility
+### 6. Performance on Modest Hardware (`src/render/quality.ts`)
 
-- **Seeded Determinism (`src/core/random.ts`):** All startup placement and surface markings draw sequentially from a single Park–Miller LCG (`seed = 4021`). Because consumers pull from one shared stream, initialization order in `createAquarium` defines the exact visual layout.
-- **Dual Light/Dark Theme (`src/theme.ts`, `src/style.css`):** CSS custom properties (`--mode`, `--fog`) on `:root` follow `prefers-color-scheme: dark` or explicit `data-theme="light" | "dark"` attributes. A `MutationObserver` and `matchMedia` listener trigger smooth exponential transitions across lighting, fog, seabed colors, caustic intensity, sun rays, distant fish, twinkling marine snow, and Pip's pulsing cyan bioluminescent spots.
+- **Pixel cap:** The canvas is the largest user of graphics memory, so it never exceeds 5 million pixels (or a pixel ratio of `2`), whatever the screen size.
+- **Governor:** If frames average slower than `21 ms`, the canvas steps down to 3.2, 2.0 and finally 1.2 million pixels; the last step also turns off cast shadows. If a step makes no difference, it is undone and quality stays put.
+- **Manual control:** Add `?quality=high` or `?quality=low` to the address to pin either end.
+
+Budgets and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md).
+
+### 7. Deterministic Seeding, Theming & Accessibility
+
+- **Seeded Determinism (`src/core/random.ts`):** The scene looks the same on every load. Each system draws from its own seeded Park–Miller stream, so changing one never reshuffles another. A separate stream drives behaviour while running.
+- **Dual Light/Dark Theme (`src/theme.ts`, `src/style.css`):** CSS custom properties (`--mode`, `--fog`) on `:root` follow `prefers-color-scheme: dark` or explicit `data-theme="light" | "dark"` attributes. A `MutationObserver` and `matchMedia` listener trigger smooth exponential transitions across lighting, fog, seabed colors, caustics, sunlight, fish, twinkling marine snow, the glowing tips of corals and anemones, and Pip's pulsing cyan bioluminescent spots.
 - **Reduced Motion (`src/core/motion.ts`):** When `prefers-reduced-motion: reduce` is active, `MOTION` scales ambient sway, particle drift, and camera parallax to `0.5`, and CSS UI transitions are disabled.
 
 ---

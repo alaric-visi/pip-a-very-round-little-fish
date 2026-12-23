@@ -7,8 +7,13 @@
  */
 import * as THREE from 'three';
 import { TAU, clamp, smoothstep } from '../core/math';
-import { rr } from '../core/random';
-import { paintFin, paintSkin } from '../render/textures';
+import { createRandom } from '../core/random';
+import { patchSurface, type SurfacePatch, type Water } from '../render/water';
+import type { Theme } from '../theme';
+import { paintFin, paintIris, paintSkin } from './skin';
+
+/** Seed for Pip's markings. Change it for a different-looking fish. */
+const SEED = 380235687;
 
 /** Body scale at rest... */
 export const BASE_S: Readonly<THREE.Vector3> = new THREE.Vector3(1, 0.93, 1.08);
@@ -24,11 +29,28 @@ export const LID_WIDE = -1.15;
 export const LID_HAPPY = -0.12;
 
 const ER = 0.27; // eye radius
+const LID_R = ER * 1.075; // clears the bulge of the iris
 const UP = new THREE.Vector3(0, 1, 0);
 
 /** Surface normal of an ellipsoid with scale `s`, at unit direction `d`. */
 const normalAt = (d: THREE.Vector3, s: Readonly<THREE.Vector3>): THREE.Vector3 =>
   new THREE.Vector3(d.x / s.x, d.y / s.y, d.z / s.z).normalize();
+
+/** Soft ripples running out along each fin, which glows with light from behind. */
+const finPatch: SurfacePatch = {
+  key: 'fin',
+  vertexPars: /* glsl */ `
+    float finWave(float r, float a) { return r * 13.0 - uTime * 7.0 + sin(a * 2.0) * 1.6; }`,
+  normal: /* glsl */ `
+    float finR = length(position.xy), finA = atan(position.y, position.x);
+    vec3 objectNormal = normalize(vec3(-position.xy / max(finR, 0.01) * cos(finWave(finR, finA)) * finR * 0.9, 1.0));`,
+  position: /* glsl */ `
+    float r = length(position.xy), a = atan(position.y, position.x);
+    vec3 transformed = position;
+    transformed.z += (sin(finWave(r, a)) * 0.07 + 0.03 * cos(a * 18.0)) * r;`,
+  color: 'diffuseColor.rgb *= mix(vec3(1.0, 0.86, 0.74), vec3(1.05, 1.12, 1.25), smoothstep(0.1, 0.9, length(vMapUv - 0.5) * 2.0));',
+  glow: 'totalEmissiveRadiance += diffuseColor.rgb * uSunColor * 0.3;',
+};
 
 interface Feature {
   obj: THREE.Object3D;
@@ -64,7 +86,6 @@ export interface PipModel {
   readonly root: THREE.Group;
   readonly bob: THREE.Group;
   readonly mouth: THREE.Group;
-  readonly bodyMaterial: THREE.MeshStandardMaterial;
   /** Live body scale. Change it, then call `applyShape`. */
   readonly scale: THREE.Vector3;
   /** Resize the body to `scale`, re-pin the features and set spike length (0.14 = nubs, 1 = full). */
@@ -76,11 +97,28 @@ export interface PipModel {
   setLids(angle: number): void;
   /** `gape` 0..1 opens the mouth; `smile` scales the smile; `happy` 0..1 lifts it. */
   setMouth(gape: number, smile: number, happy: number): void;
+  applyTheme(theme: Theme): void;
   /** Does the ray hit Pip (a generous sphere round the body)? */
   hitTest(ray: THREE.Ray): boolean;
 }
 
-export function createPipModel(anisotropy: number): PipModel {
+export interface PipSurroundings {
+  water: Water;
+  /** Blurred surroundings for glossy reflections. */
+  reflections: THREE.Texture;
+  anisotropy: number;
+}
+
+/** Half a sphere bulging toward +z, with a flat picture mapped straight onto it. */
+function dome(): THREE.BufferGeometry {
+  const geometry = new THREE.SphereGeometry(1, 40, 14, 0, TAU, 0, Math.PI / 2).rotateX(Math.PI / 2);
+  const pos = geometry.getAttribute('position'), uv = geometry.getAttribute('uv');
+  for (let i = 0; i < pos.count; i++) uv.setXY(i, 0.5 + 0.5 * pos.getX(i), 0.5 + 0.5 * pos.getY(i));
+  return geometry;
+}
+
+export function createPipModel({ water, reflections, anisotropy }: PipSurroundings): PipModel {
+  const random = createRandom(SEED);
   const root = new THREE.Group();
   root.rotation.order = 'YXZ';
   const bob = new THREE.Group();
@@ -93,23 +131,41 @@ export function createPipModel(anisotropy: number): PipModel {
     bob.add(obj);
   };
 
+  /** Materials that reflect the water around Pip. */
+  const glossy: THREE.MeshStandardMaterial[] = [];
+  const reflective = <T extends THREE.MeshStandardMaterial>(material: T): T => {
+    material.envMap = reflections;
+    glossy.push(material);
+    return material;
+  };
+
   // ── body
-  const skin = paintSkin(anisotropy);
-  const bodyMaterial = new THREE.MeshStandardMaterial({
-    map: skin.map, emissiveMap: skin.glow, emissive: 0x46f0ff, emissiveIntensity: 0,
-    roughness: 0.42, metalness: 0,
-  });
+  const skin = paintSkin(random, anisotropy);
+  // light catching the edge of the skin, as if shining through it
+  const softRim = 'totalEmissiveRadiance += diffuseColor.rgb * uSunColor * 0.4 * pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 3.0);';
+  const bodyMaterial = patchSurface(reflective(new THREE.MeshPhysicalMaterial({
+    map: skin.map, normalMap: skin.relief, emissiveMap: skin.glow, emissive: 0x46f0ff,
+    roughness: 0.5, clearcoat: 0.5, clearcoatRoughness: 0.26,
+  })), water, { key: 'skin', glow: `totalEmissiveRadiance *= uGlow;\n${softRim}` });
   const body = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), bodyMaterial);
   bob.add(body);
 
-  // ── eyes: white ball; iris + pupil + shines on a pivot that aims; and a
+  // ── eyes: white ball; painted iris + shines on a pivot that aims; and a
   // hemispherical lid that rotates down to blink.
   const unitSphere = new THREE.SphereGeometry(1, 32, 20);
-  const scleraMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.18 });
-  const irisMat = new THREE.MeshStandardMaterial({ color: '#3a2415', roughness: 0.3 });
-  const pupilMat = new THREE.MeshStandardMaterial({ color: '#0b0705', roughness: 0.15 });
+  const irisDome = dome();
+  const scleraMat = patchSurface(
+    reflective(new THREE.MeshStandardMaterial({ color: '#f6f4ee', roughness: 0.16 })), water, { key: 'sclera' },
+  );
+  const irisMat = reflective(new THREE.MeshStandardMaterial({ map: paintIris(), roughness: 0.12 }));
   const shineMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
-  const lidMat = new THREE.MeshStandardMaterial({ color: '#f0c250', roughness: 0.45, side: THREE.DoubleSide });
+  const lidMat = patchSurface(
+    new THREE.MeshStandardMaterial({ color: '#efbb48', roughness: 0.5, side: THREE.DoubleSide }), water,
+    { key: 'lid', glow: softRim },
+  );
+  const lidGeometry = new THREE.SphereGeometry(LID_R, 48, 20, 0, TAU, 0, Math.PI / 2);
+  const lidEdgeGeometry = new THREE.TorusGeometry(LID_R, 0.007, 8, 56).rotateX(Math.PI / 2);
+  const lidEdgeMat = new THREE.MeshStandardMaterial({ color: '#a9671f', roughness: 0.5 });
   const eyes: Eye[] = [];
   for (const sx of [-1, 1]) {
     const dir = new THREE.Vector3(0.5 * sx, 0.36, 0.8).normalize();
@@ -121,20 +177,18 @@ export function createPipModel(anisotropy: number): PipModel {
     const pivot = new THREE.Group();
     pivot.position.z = -0.07;
     group.add(pivot);
-    const iris = new THREE.Mesh(unitSphere, irisMat);
-    iris.scale.set(0.15, 0.15, 0.07);
+    const iris = new THREE.Mesh(irisDome, irisMat);
+    iris.scale.set(0.16, 0.16, 0.07);
     iris.position.z = 0.212;
-    const pupil = new THREE.Mesh(unitSphere, pupilMat);
-    pupil.scale.set(0.112, 0.112, 0.06);
-    pupil.position.z = 0.23;
     const shine1 = new THREE.Mesh(unitSphere, shineMat);
     shine1.scale.setScalar(0.042);
     shine1.position.set(-0.048, 0.052, 0.282);
     const shine2 = new THREE.Mesh(unitSphere, shineMat);
     shine2.scale.setScalar(0.02);
     shine2.position.set(0.05, -0.042, 0.276);
-    pivot.add(iris, pupil, shine1, shine2);
-    const lid = new THREE.Mesh(new THREE.SphereGeometry(ER * 1.05, 40, 16, 0, TAU, 0, Math.PI / 2), lidMat);
+    pivot.add(iris, shine1, shine2);
+    const lid = new THREE.Mesh(lidGeometry, lidMat);
+    lid.add(new THREE.Mesh(lidEdgeGeometry, lidEdgeMat));
     lid.position.z = -0.07;
     lid.rotation.x = LID_OPEN;
     group.add(lid);
@@ -167,15 +221,15 @@ export function createPipModel(anisotropy: number): PipModel {
   pin(mouth, mouthDir, 1);
 
   // ── fins: fan-shaped sectors. pivot = orientation on the body, flap = beat.
-  const finMat = new THREE.MeshStandardMaterial({
-    color: '#f6a43c', map: paintFin(anisotropy), transparent: true, side: THREE.DoubleSide,
-    roughness: 0.55, depthWrite: false,
-  });
+  const finMat = patchSurface(new THREE.MeshStandardMaterial({
+    color: '#f79f36', map: paintFin(anisotropy), transparent: true, side: THREE.DoubleSide,
+    roughness: 0.45, depthWrite: false,
+  }), water, finPatch);
   function makeFin(
     radius: number, spread: number,
     pointDir: THREE.Vector3, hingeDir: THREE.Vector3, surfDir: THREE.Vector3, inset: number,
   ): Fin {
-    const mesh = new THREE.Mesh(new THREE.CircleGeometry(radius, 24, -spread / 2, spread), finMat);
+    const mesh = new THREE.Mesh(new THREE.RingGeometry(0.01, radius, 48, 10, -spread / 2, spread), finMat);
     const flap = new THREE.Group();
     flap.add(mesh);
     const pivot = new THREE.Group();
@@ -212,19 +266,22 @@ export function createPipModel(anisotropy: number): PipModel {
     const d = V(Math.cos(phi) * r, y, Math.sin(phi) * r);
     if (!avoid.some((a) => d.angleTo(a.d) < a.r)) spikeDirs.push(d);
   }
-  const spikeGeo = new THREE.ConeGeometry(0.045, 0.25, 7, 1);
+  const spikeGeo = new THREE.ConeGeometry(0.045, 0.25, 9, 1);
   spikeGeo.translate(0, 0.125, 0);
   const spikeMesh = new THREE.InstancedMesh(
-    spikeGeo, new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.45 }), spikeDirs.length,
+    spikeGeo, patchSurface(new THREE.MeshStandardMaterial({ roughness: 0.4 }), water, { key: 'spike' }), spikeDirs.length,
   );
   spikeMesh.frustumCulled = false;
   const spikeLow = new THREE.Color('#fff4dc'), spikeHigh = new THREE.Color('#d99b35'), spikeCol = new THREE.Color();
   const spikes: Spike[] = spikeDirs.map((dir, i) => {
     spikeMesh.setColorAt(i, spikeCol.copy(spikeLow).lerp(spikeHigh, smoothstep(-0.25, 0.6, dir.y)));
-    return { dir, q: new THREE.Quaternion().setFromUnitVectors(UP, normalAt(dir, BASE_S)), k: rr(0.85, 1.15) };
+    return { dir, q: new THREE.Quaternion().setFromUnitVectors(UP, normalAt(dir, BASE_S)), k: random.rr(0.85, 1.15) };
   });
   if (spikeMesh.instanceColor) spikeMesh.instanceColor.needsUpdate = true;
   bob.add(spikeMesh);
+
+  for (const mesh of [body, spikeMesh, ...eyes.map((e) => e.lid)]) mesh.castShadow = true;
+  body.receiveShadow = true;
 
   // ── pose controls
   const tmp = new THREE.Vector3(), spikeScale = new THREE.Vector3(), m4 = new THREE.Matrix4();
@@ -271,6 +328,10 @@ export function createPipModel(anisotropy: number): PipModel {
     smile.scale.set(sk, sk * (1 + 0.3 * happy), sk);
   }
 
+  function applyTheme(theme: Theme): void {
+    for (const material of glossy) material.envMapIntensity = theme.number('reflectI');
+  }
+
   function hitTest(ray: THREE.Ray): boolean {
     body.getWorldPosition(hitSphere.center);
     hitSphere.radius = Math.max(S.x, S.y, S.z) * 1.1 + 0.15;
@@ -278,7 +339,7 @@ export function createPipModel(anisotropy: number): PipModel {
   }
 
   return {
-    root, bob, mouth, bodyMaterial, scale: S,
-    applyShape, flapFins, aimEyes, setLids, setMouth, hitTest,
+    root, bob, mouth, scale: S,
+    applyShape, flapFins, aimEyes, setLids, setMouth, applyTheme, hitTest,
   };
 }

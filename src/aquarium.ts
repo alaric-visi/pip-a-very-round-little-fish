@@ -5,34 +5,76 @@ import { MOTION } from './core/motion';
 import { rr } from './core/random';
 import { createPointer, type Pointer } from './input';
 import { createPip, type Pip } from './pip/pip';
+import { createCaustics } from './render/caustics';
 import { LEGACY_LIGHT_SCALE } from './render/legacy';
+import { createQuality } from './render/quality';
+import { createReflections } from './render/reflections';
+import { bakeRock, bakeSand } from './render/surfaces';
+import { SUN, createWater } from './render/water';
 import { createTheme, type Theme } from './theme';
-import { createView, frameView, type View } from './view';
+import { createView, frameView } from './view';
 import { createBubbles } from './world/bubbles';
 import { createFood, type Food } from './world/food';
-import { createKelp } from './world/kelp';
+import { createPebbles } from './world/pebbles';
 import { createPlankton } from './world/plankton';
+import { createPlants } from './world/plants';
+import { createReef } from './world/reef';
 import { createRocks } from './world/rocks';
 import { createSchool } from './world/school';
 import { createSeabed } from './world/seabed';
-import { createSunRays } from './world/sunRays';
+import { createSoftCorals } from './world/softCorals';
+import { createSunlight } from './world/sunlight';
 import { createVents } from './world/vents';
 
 export interface Aquarium {
-  readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
-  readonly view: View;
   readonly pointer: Pointer;
-  readonly theme: Theme;
   readonly pip: Pip;
   readonly food: Food;
   /** Match the renderer and camera to the stage's current size. */
   layout(): void;
   /** Drop food somewhere above Pip. */
   feedNearPip(): void;
-  /** Advance by `dt` seconds. */
-  update(dt: number): void;
-  render(): void;
+  /** Draw a frame, `elapsed` seconds after the last one. */
+  frame(elapsed: number): void;
+}
+
+/** Longest step the simulation takes, so a hidden tab doesn't cause a jump. */
+const MAX_STEP = 1 / 20;
+
+/** A part of the scene that follows the light / dark theme. */
+interface Themed {
+  applyTheme(theme: Theme, t: number): void;
+}
+
+/** Sun, sky and rim light. Colours and strengths come from the theme. */
+function createLights(scene: THREE.Scene) {
+  const hemi = new THREE.HemisphereLight();
+  const key = new THREE.DirectionalLight();
+  key.target.position.set(0, -2, -3.5);
+  key.position.copy(SUN).multiplyScalar(20).add(key.target.position);
+  key.castShadow = true;
+  key.shadow.mapSize.set(1024, 1024);
+  key.shadow.bias = -0.0006;
+  key.shadow.normalBias = 0.035;
+  key.shadow.radius = 2.5;
+  Object.assign(key.shadow.camera, { left: -10.5, right: 10.5, top: 8, bottom: -7, near: 8, far: 34 });
+  const rim = new THREE.DirectionalLight();
+  rim.position.set(5, 2.5, -6);
+  scene.add(hemi, key, key.target, rim);
+
+  return {
+    key,
+    applyTheme(theme: Theme): void {
+      theme.color(hemi.color, 'sky');
+      theme.color(hemi.groundColor, 'ground');
+      theme.color(key.color, 'key');
+      theme.color(rim.color, 'rim');
+      hemi.intensity = theme.number('hemiI') * LEGACY_LIGHT_SCALE;
+      key.intensity = theme.number('keyI') * LEGACY_LIGHT_SCALE;
+      rim.intensity = theme.number('rimI') * LEGACY_LIGHT_SCALE;
+    },
+  };
 }
 
 export function createAquarium(stage: HTMLElement, renderer: THREE.WebGLRenderer): Aquarium {
@@ -41,104 +83,83 @@ export function createAquarium(stage: HTMLElement, renderer: THREE.WebGLRenderer
   scene.fog = fog;
   const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 120);
   const view = createView(camera);
+  const quality = createQuality();
+  const anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
-  // Intensities are re-set from the theme palette every frame.
-  const hemi = new THREE.HemisphereLight(0xc8f5ff, 0xe6cc98, 0.72 * LEGACY_LIGHT_SCALE);
-  const key = new THREE.DirectionalLight(0xfff0cf, 0.85 * LEGACY_LIGHT_SCALE);
-  key.position.set(-3, 8, 6); // sun from the upper left, matching the light rays
-  const rim = new THREE.DirectionalLight(0xa9f2ff, 0.5 * LEGACY_LIGHT_SCALE);
-  rim.position.set(5, 2.5, -6);
-  scene.add(hemi, key, rim);
-
-  // Build order matters: these draw from the seeded random stream in turn
-  // (see core/random.ts), so reordering them changes how the scene looks.
-  const seabed = createSeabed();
-  scene.add(seabed.mesh);
-  createRocks(scene);
-  const kelp = createKelp(scene);
-  const rays = createSunRays(scene);
-  const plankton = createPlankton(scene);
-  const bubbles = createBubbles(scene);
+  const caustics = createCaustics(renderer);
+  const water = createWater(caustics.texture);
+  const lights = createLights(scene);
+  const stone = bakeRock(anisotropy);
+  const rocks = createRocks(scene, water, stone);
+  const seabed = createSeabed(scene, water, bakeSand(anisotropy), rocks.footprints);
+  createReef(scene, water, stone, rocks);
+  createSoftCorals(scene, water, rocks);
+  createPebbles(scene, water);
+  createPlants(scene, water, rocks);
+  const sunlight = createSunlight(scene, water);
+  const plankton = createPlankton(scene, water);
+  const school = createSchool(scene, water);
+  const bubbles = createBubbles(scene, water);
   const vents = createVents(bubbles);
-  const school = createSchool(scene);
   const food = createFood(scene, bubbles, view);
   const pointer = createPointer();
 
   function layout(): void {
     const w = Math.max(1, stage.clientWidth), h = Math.max(1, stage.clientHeight);
-    renderer.setSize(w, h, false);
+    lights.key.castShadow = quality.shadows;
+    renderer.setDrawingBufferSize(w, h, quality.pixelRatio(w, h));
     frameView(view, camera, w / h);
     fog.near = view.camDist + 1.5;
     fog.far = view.camDist + 27;
-    seabed.uniforms.uFade.value.set(view.camDist + 7, view.camDist + 32);
-    seabed.uniforms.uDetail.value.set(view.camDist + 4, view.camDist + 19);
-    const pixelsPerUnit = renderer.domElement.height / (2 * view.tanHalf);
-    bubbles.uniforms.uScale.value = pixelsPerUnit;
-    plankton.uniforms.uScale.value = pixelsPerUnit;
+    seabed.layout(view);
+    water.uniforms.uPixelsPerUnit.value = renderer.domElement.height / (2 * view.tanHalf);
   }
   layout(); // Pip's starting spot depends on the framing
 
   const pip = createPip({
-    scene, camera, view, pointer, food, bubbles,
-    anisotropy: renderer.capabilities.getMaxAnisotropy(),
+    scene, camera, view, pointer, food, bubbles, water, anisotropy,
+    reflections: createReflections(renderer),
   });
+
   const theme = createTheme();
-  const tint = new THREE.Color();
-
-  function applyTheme(t: number): void {
-    theme.color(hemi.color, 'sky');
-    theme.color(hemi.groundColor, 'ground');
-    hemi.intensity = theme.number('hemiI') * LEGACY_LIGHT_SCALE;
-    theme.color(key.color, 'key');
-    key.intensity = theme.number('keyI') * LEGACY_LIGHT_SCALE;
-    theme.color(rim.color, 'rim');
-    rim.intensity = theme.number('rimI') * LEGACY_LIGHT_SCALE;
-    fog.color.copy(theme.fog);
-    const u = seabed.uniforms;
-    theme.color(u.uSand.value, 'sand');
-    theme.color(u.uSandDark.value, 'sandDark');
-    theme.color(u.uCaustic.value, 'caustic');
-    u.uCausticStrength.value = theme.number('causticI');
-    rays.update(t, theme.color(tint, 'ray'), theme.number('rayI'));
-    theme.color(plankton.uniforms.uColor.value, 'snow');
-    plankton.uniforms.uOpacity.value = theme.number('snowI');
-    plankton.uniforms.uTwinkle.value = theme.number('twinkle');
-    theme.color(bubbles.uniforms.uColor.value, 'bubble');
-    pip.model.bodyMaterial.emissiveIntensity = theme.number('glow') * (0.7 + 0.3 * Math.sin(t * 1.8));
-    school.setColor(theme.color(tint, 'small'));
-  }
-
+  const themed: readonly Themed[] = [lights, water, seabed, sunlight, plankton, bubbles, school, pip.model];
   theme.read();
   theme.watch();
-  applyTheme(0);
 
   let time = 0;
 
-  function update(dt: number): void {
-    time += dt;
-    const t = time;
-
-    theme.update(dt);
-    applyTheme(t);
-
-    // gentle parallax toward the pointer
+  /** Gentle parallax toward the pointer. */
+  function moveCamera(dt: number): void {
     pointer.active = Math.max(0, pointer.active - dt);
     pointer.sx = damp(pointer.sx, pointer.inside ? pointer.ndc.x : 0, 1.8, dt);
     pointer.sy = damp(pointer.sy, pointer.inside ? pointer.ndc.y : 0, 1.8, dt);
     camera.position.set(pointer.sx * 0.5 * MOTION, 0.55 + pointer.sy * 0.28 * MOTION, view.camDist);
     camera.lookAt(view.camLook);
     camera.updateMatrixWorld();
+  }
 
-    pip.update(dt, t);
+  function update(dt: number): void {
+    time += dt;
+    water.uniforms.uTime.value = time;
+    theme.update(dt);
+    fog.color.copy(theme.fog);
+    for (const part of themed) part.applyTheme(theme, time);
+
+    moveCamera(dt);
+    pip.update(dt, time);
     food.update(dt, pip.mouth, !pip.puffed, pip.eat);
-    pip.shadow(seabed.uniforms.uShadow.value, lerp(1, 0.55, theme.m));
-    seabed.uniforms.uTime.value = t * MOTION;
-
-    kelp.update(t);
-    plankton.update(dt, t);
+    // The cast shadow does most of the work; without it, the soft pool of shade has to.
+    pip.shadow(seabed.shadow, lerp(1, 0.55, theme.m) * (quality.shadows ? 0.6 : 1.7));
     vents.update(dt);
     bubbles.update(dt);
-    school.update(t);
+    school.update(time);
+  }
+
+  function frame(elapsed: number): void {
+    if (quality.sample(elapsed * 1000)) layout();
+    update(Math.min(elapsed, MAX_STEP));
+    caustics.render(time * MOTION);
+    renderer.render(scene, camera);
   }
 
   function feedNearPip(): void {
@@ -150,11 +171,5 @@ export function createAquarium(stage: HTMLElement, renderer: THREE.WebGLRenderer
     ));
   }
 
-  return {
-    scene, camera, view, pointer, theme, pip, food,
-    layout,
-    feedNearPip,
-    update,
-    render: () => renderer.render(scene, camera),
-  };
+  return { camera, pointer, pip, food, layout, feedNearPip, frame };
 }
